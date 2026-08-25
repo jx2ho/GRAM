@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gram-automation"
+version = "0.1.0"
+description = "G.R.A.M. Windows emulator UI detection MVP"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "mss>=9,<11",
+    "numpy>=1.26,<3",
+    "opencv-python-headless>=4.10,<5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9"]
+
+[project.scripts]
+gram = "gram.cli:main"
+gram-gui = "gram.gui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
