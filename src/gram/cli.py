@@ -32,11 +32,16 @@ def _configure_console_encoding() -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gram",
-        description="G.R.A.M. v0.1 - 단일 UI 템플릿 탐지 MVP",
+        description="G.R.A.M. v0.1.1 - 단일/마스크 UI 템플릿 탐지 도구",
     )
     parser.add_argument("--list", action="store_true", help="실행 중인 창 목록만 출력")
     parser.add_argument("--hwnd", type=_parse_hwnd, help="선택할 창 핸들(10진수 또는 0x...) ")
     parser.add_argument("--template", type=Path, help="등록할 테스트 UI 이미지 경로")
+    parser.add_argument(
+        "--mask",
+        type=Path,
+        help="템플릿 마스크 경로 (생략하면 같은 이름의 .mask.png 자동 사용)",
+    )
     parser.add_argument(
         "--threshold",
         type=_threshold,
@@ -139,15 +144,21 @@ def run(args: argparse.Namespace) -> int:
         output_path,
     )
 
-    match = detect_template(capture.image, args.template)
+    match = detect_template(capture.image, args.template, args.mask)
+    mask_details = ""
+    if match.mask_name is not None and match.mask_valid_ratio is not None:
+        mask_details = (
+            f" | 마스크={match.mask_name} | 유효 비율={match.mask_valid_ratio:.2%}"
+        )
     LOGGER.info(
-        "단계=UI 탐지 | UI=%s | 신뢰도=%.4f | 영역=(%d,%d,%dx%d)",
+        "단계=UI 탐지 | UI=%s | 신뢰도=%.4f | 영역=(%d,%d,%dx%d)%s",
         match.template_name,
         match.confidence,
         match.left,
         match.top,
         match.width,
         match.height,
+        mask_details,
     )
     if match.confidence < args.threshold:
         LOGGER.error(
@@ -170,7 +181,9 @@ def run(args: argparse.Namespace) -> int:
     verification_capture = capture_client(selected.hwnd)
     if verification_capture.bounds != capture.bounds:
         raise InputError("탐지 후 창 위치 또는 크기가 바뀌어 클릭을 중단했습니다.")
-    verification_match = detect_template(verification_capture.image, args.template)
+    verification_match = detect_template(
+        verification_capture.image, args.template, args.mask
+    )
     if verification_match.confidence < args.threshold:
         raise InputError(
             "클릭 직전 재검증에서 UI 탐지 신뢰도가 임계값보다 낮아졌습니다."

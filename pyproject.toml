@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gram-automation"
-version = "0.1.0"
-description = "G.R.A.M. Windows emulator UI detection MVP"
+version = "0.1.1"
+description = "G.R.A.M. Windows emulator masked UI detection MVP"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [

@@ -43,8 +43,6 @@ def click_once(
         raise InputError(str(exc)) from exc
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
-    user32.GetCursorPos.restype = wintypes.BOOL
     user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
     user32.SetCursorPos.restype = wintypes.BOOL
     user32.mouse_event.argtypes = [
@@ -55,18 +53,12 @@ def click_once(
         ctypes.c_size_t,
     ]
 
-    original = wintypes.POINT()
-    has_original = bool(user32.GetCursorPos(ctypes.byref(original)))
     if not user32.SetCursorPos(*screen_point):
         raise InputError("마우스 커서를 탐지 좌표로 이동하지 못했습니다.")
 
     mouseeventf_leftdown = 0x0002
     mouseeventf_leftup = 0x0004
-    try:
-        user32.mouse_event(mouseeventf_leftdown, 0, 0, 0, 0)
-        user32.mouse_event(mouseeventf_leftup, 0, 0, 0, 0)
-        time.sleep(0.05)
-    finally:
-        if has_original:
-            user32.SetCursorPos(original.x, original.y)
+    user32.mouse_event(mouseeventf_leftdown, 0, 0, 0, 0)
+    user32.mouse_event(mouseeventf_leftup, 0, 0, 0, 0)
+    time.sleep(0.05)
     return screen_point

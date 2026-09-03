@@ -10,3 +10,4 @@ data/screenshots/*
 !data/screenshots/.gitkeep
 
 data/templates/template_*.png
+data/templates/template_*.samples/

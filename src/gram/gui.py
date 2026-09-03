@@ -8,10 +8,21 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import cv2
+import numpy as np
 
 from gram.core.capture import CaptureError, CaptureResult, capture_client, save_capture
 from gram.core.detection import DetectionError, MatchResult, detect_template
 from gram.core.input import InputError, click_once
+from gram.core.masking import (
+    DEFAULT_PIXEL_TOLERANCE,
+    MAX_MASK_SAMPLES,
+    MIN_MASK_SAMPLES,
+    MaskError,
+    build_stability_mask,
+    load_mask,
+    mask_path_for_template,
+    sample_dir_for_template,
+)
 from gram.core.windows import (
     WindowError,
     WindowInfo,
@@ -20,7 +31,7 @@ from gram.core.windows import (
     list_windows,
 )
 
-APP_TITLE = "G.R.A.M. v0.1 테스트 도구"
+APP_TITLE = "G.R.A.M. v0.1.1 테스트 도구"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_DIR = PROJECT_ROOT / "data" / "templates"
 SCREENSHOT_DIR = PROJECT_ROOT / "data" / "screenshots"
@@ -56,9 +67,14 @@ class GramTestApp:
         self.photo: tk.PhotoImage | None = None
         self.drag_start: tuple[int, int] | None = None
         self.selection_id: int | None = None
+        self.sample_bounds: tuple[int, int, int, int] | None = None
+        self.mask_samples: list[np.ndarray] = []
+        self.sample_capture_size: tuple[int, int] | None = None
 
         self.template_var = tk.StringVar()
         self.threshold_var = tk.StringVar(value="0.85")
+        self.mask_tolerance_var = tk.StringVar(value=str(DEFAULT_PIXEL_TOLERANCE))
+        self.mask_status_var = tk.StringVar(value="마스크 없음 · 단일 템플릿 탐지")
         self.status_var = tk.StringVar(value="창을 선택하고 ‘화면 캡처’를 누르세요.")
 
         self._build_ui()
@@ -112,6 +128,31 @@ class GramTestApp:
             text="안전한 1회 클릭",
             command=self.test_click,
         ).pack(side=tk.LEFT, padx=4)
+
+        mask_frame = ttk.LabelFrame(controls, text="다중 샘플 배경 마스크", padding=6)
+        mask_frame.grid(
+            row=3, column=0, columnspan=4, pady=(10, 0), sticky=tk.EW
+        )
+        ttk.Label(
+            mask_frame,
+            text="첫 샘플 영역을 드래그한 뒤 배경이 바뀔 때마다 같은 영역을 추가하세요.",
+        ).pack(side=tk.LEFT)
+        ttk.Button(mask_frame, text="샘플 추가", command=self.add_mask_sample).pack(
+            side=tk.LEFT, padx=(14, 4)
+        )
+        ttk.Button(mask_frame, text="마스크 생성", command=self.generate_mask).pack(
+            side=tk.LEFT, padx=4
+        )
+        ttk.Label(mask_frame, text="픽셀 오차").pack(side=tk.LEFT, padx=(12, 0))
+        ttk.Spinbox(
+            mask_frame,
+            from_=0,
+            to=255,
+            increment=1,
+            width=5,
+            textvariable=self.mask_tolerance_var,
+        ).pack(side=tk.LEFT, padx=(4, 8))
+        ttk.Label(mask_frame, textvariable=self.mask_status_var).pack(side=tk.LEFT)
         controls.columnconfigure(1, weight=1)
 
         ttk.Label(self.root, textvariable=self.status_var, padding=(10, 2)).pack(fill=tk.X)
@@ -167,10 +208,7 @@ class GramTestApp:
             filetypes=(("PNG 이미지", "*.png"), ("이미지", "*.jpg;*.jpeg;*.bmp")),
         )
         if path:
-            self.template_path = Path(path)
-            self.template_var.set(path)
-            self.status_var.set(f"템플릿 선택: {self.template_path.name}")
-            self._log(f"템플릿을 선택했습니다: {self.template_path}")
+            self._select_template_path(Path(path), reset_samples=True)
 
     def capture_window(self) -> None:
         try:
@@ -205,6 +243,78 @@ class GramTestApp:
             message = (
                 f"탐지 실패: 신뢰도 {match.confidence:.4f} < 임계값 {threshold:.4f}"
             )
+        self.status_var.set(message)
+        self._log(message)
+
+    def add_mask_sample(self) -> None:
+        if self.sample_bounds is None or not self.mask_samples:
+            self._show_error("먼저 캡처 화면에서 마스크를 만들 UI 영역을 드래그하세요.")
+            return
+        if len(self.mask_samples) >= MAX_MASK_SAMPLES:
+            self._show_error(f"샘플은 최대 {MAX_MASK_SAMPLES}개까지 수집할 수 있습니다.")
+            return
+
+        try:
+            capture = self._capture_selected(save=True)
+            image_size = capture.image.shape[:2]
+            if image_size != self.sample_capture_size:
+                raise MaskError(
+                    "첫 샘플 이후 창의 클라이언트 크기가 바뀌었습니다. "
+                    "같은 창 크기와 DPI 배율로 다시 수집하세요."
+                )
+            sample = self._crop_sample(capture.image)
+            if sample.shape != self.mask_samples[0].shape:
+                raise MaskError("추가 샘플의 선택 영역 크기가 첫 샘플과 다릅니다.")
+            template_path = self._get_template_path()
+            sample_number = len(self.mask_samples) + 1
+            sample_path = save_capture(
+                sample,
+                sample_dir_for_template(template_path)
+                / f"sample_{sample_number:02d}.png",
+            )
+        except (WindowError, CaptureError, DetectionError, MaskError) as exc:
+            self._show_error(str(exc))
+            return
+
+        self.capture = capture
+        self.mask_samples.append(sample)
+        self._display_capture(capture, selection=self.sample_bounds)
+        self._update_mask_status()
+        message = (
+            f"마스크 샘플 {sample_number}/{MAX_MASK_SAMPLES} 저장: {sample_path.name}"
+        )
+        self.status_var.set(message)
+        self._log(message)
+
+    def generate_mask(self) -> None:
+        if len(self.mask_samples) < MIN_MASK_SAMPLES:
+            self._show_error(
+                f"마스크 생성에는 최소 {MIN_MASK_SAMPLES}개 샘플이 필요합니다. "
+                f"현재 {len(self.mask_samples)}개입니다."
+            )
+            return
+        try:
+            tolerance = self._get_mask_tolerance()
+            result = build_stability_mask(
+                self.mask_samples,
+                pixel_tolerance=tolerance,
+            )
+            template_path = self._get_template_path()
+            mask_path = save_capture(
+                result.mask,
+                mask_path_for_template(template_path),
+            )
+            self._display_mask_preview(result.mask)
+        except (CaptureError, DetectionError, MaskError) as exc:
+            self._show_error(str(exc))
+            return
+
+        self._update_mask_status(result.valid_ratio)
+        message = (
+            f"마스크 생성 완료: {mask_path.name}, 샘플={result.sample_count}, "
+            f"유효 픽셀={result.valid_pixels}/{result.total_pixels} "
+            f"({result.valid_ratio:.2%})"
+        )
         self.status_var.set(message)
         self._log(message)
 
@@ -260,9 +370,16 @@ class GramTestApp:
         threshold = self._get_threshold()
         capture = self._capture_selected(save=True)
         match = detect_template(capture.image, template_path)
+        mask_details = ""
+        if match.mask_name is not None and match.mask_valid_ratio is not None:
+            mask_details = (
+                f", 마스크={match.mask_name}, "
+                f"유효 비율={match.mask_valid_ratio:.2%}"
+            )
         self._log(
             f"UI 탐지: {match.template_name}, 신뢰도={match.confidence:.4f}, "
             f"영역=({match.left}, {match.top}, {match.width}x{match.height})"
+            f"{mask_details}"
         )
         return capture, match, threshold
 
@@ -290,6 +407,7 @@ class GramTestApp:
         capture: CaptureResult,
         match: MatchResult | None = None,
         passed: bool = True,
+        selection: tuple[int, int, int, int] | None = None,
     ) -> None:
         image = capture.image.copy()
         if match is not None:
@@ -309,6 +427,9 @@ class GramTestApp:
                 markerSize=24,
                 thickness=2,
             )
+        if selection is not None:
+            left, top, right, bottom = selection
+            cv2.rectangle(image, (left, top), (right, bottom), (255, 215, 0), 2)
 
         height, width = image.shape[:2]
         display_width, display_height, scale = fit_dimensions(
@@ -391,11 +512,23 @@ class GramTestApp:
         except CaptureError as exc:
             self._show_error(str(exc))
             return
-        self.template_path = path
-        self.template_var.set(str(path))
-        self.status_var.set(f"템플릿 저장 완료: {path.name}")
+        self.sample_bounds = (left, top, right, bottom)
+        self.sample_capture_size = self.capture.image.shape[:2]
+        self.mask_samples = [template]
+        try:
+            first_sample_path = save_capture(
+                template,
+                sample_dir_for_template(path) / "sample_01.png",
+            )
+        except CaptureError as exc:
+            self._show_error(str(exc))
+            return
+        self._select_template_path(path, reset_samples=False)
+        self._display_capture(self.capture, selection=self.sample_bounds)
+        self.status_var.set(f"템플릿 저장 완료: {path.name} · 마스크 샘플 1개")
         self._log(
-            f"템플릿 저장: {path}, 영역=({left}, {top}, {right-left}x{bottom-top})"
+            f"템플릿 저장: {path}, 영역=({left}, {top}, {right-left}x{bottom-top}), "
+            f"첫 샘플={first_sample_path}"
         )
 
     def _selected_window(self) -> WindowInfo:
@@ -433,6 +566,71 @@ class GramTestApp:
         if not 0.0 <= threshold <= 1.0:
             raise DetectionError("임계값은 0.0에서 1.0 사이여야 합니다.")
         return threshold
+
+    def _get_mask_tolerance(self) -> int:
+        try:
+            tolerance = int(self.mask_tolerance_var.get())
+        except ValueError as exc:
+            raise MaskError("픽셀 오차는 정수여야 합니다.") from exc
+        if not 0 <= tolerance <= 255:
+            raise MaskError("픽셀 오차는 0~255 사이여야 합니다.")
+        return tolerance
+
+    def _select_template_path(self, path: Path, *, reset_samples: bool) -> None:
+        self.template_path = path
+        self.template_var.set(str(path))
+        if reset_samples:
+            self.sample_bounds = None
+            self.sample_capture_size = None
+            self.mask_samples = []
+        self._update_mask_status()
+        self.status_var.set(f"템플릿 선택: {path.name}")
+        self._log(f"템플릿을 선택했습니다: {path}")
+
+    def _update_mask_status(self, valid_ratio: float | None = None) -> None:
+        template_path = self.template_path
+        if template_path is not None:
+            mask_path = mask_path_for_template(template_path)
+            if mask_path.is_file():
+                if valid_ratio is None:
+                    try:
+                        mask = load_mask(mask_path)
+                        valid_ratio = float(np.count_nonzero(mask)) / mask.size
+                    except MaskError:
+                        valid_ratio = None
+                ratio_text = (
+                    f" · 유효 {valid_ratio:.2%}" if valid_ratio is not None else ""
+                )
+                self.mask_status_var.set(f"마스크 사용{ratio_text}")
+                return
+        sample_text = f" · 샘플 {len(self.mask_samples)}/{MAX_MASK_SAMPLES}"
+        self.mask_status_var.set(f"마스크 없음{sample_text}")
+
+    def _crop_sample(self, image: np.ndarray) -> np.ndarray:
+        if self.sample_bounds is None:
+            raise MaskError("샘플 선택 영역이 없습니다.")
+        left, top, right, bottom = self.sample_bounds
+        image_height, image_width = image.shape[:2]
+        if not (0 <= left < right <= image_width and 0 <= top < bottom <= image_height):
+            raise MaskError("샘플 선택 영역이 현재 캡처 범위를 벗어났습니다.")
+        return image[top:bottom, left:right].copy()
+
+    def _display_mask_preview(self, mask: np.ndarray) -> None:
+        if self.capture is None or self.sample_bounds is None:
+            raise MaskError("마스크를 표시할 원본 캡처가 없습니다.")
+        left, top, right, bottom = self.sample_bounds
+        if mask.shape != (bottom - top, right - left):
+            raise MaskError("마스크 미리보기 크기가 선택 영역과 다릅니다.")
+        preview = self.capture.image.copy()
+        region = preview[top:bottom, left:right]
+        inactive = mask == 0
+        active = mask > 0
+        region[inactive] = (region[inactive].astype(np.float32) * 0.18).astype(np.uint8)
+        green = np.zeros_like(region)
+        green[:, :] = (0, 255, 0)
+        region[active] = cv2.addWeighted(region, 0.45, green, 0.55, 0)[active]
+        preview_capture = CaptureResult(image=preview, bounds=self.capture.bounds)
+        self._display_capture(preview_capture, selection=self.sample_bounds)
 
     def _inside_preview(self, x: int, y: int) -> bool:
         return 0 <= x < self.preview_size[0] and 0 <= y < self.preview_size[1]
